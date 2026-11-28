@@ -29,6 +29,7 @@ func TestHandleOutdatedPodInformer(t *testing.T) {
 	require.NoError(t, labelsfilter.ParseLabelPrefixCfg(hivetest.Logger(t), nil, nil, ""))
 
 	notFoundErr := k8sErrors.NewNotFound(schema.GroupResource{Group: "core", Resource: "pod"}, "foo")
+	nsNotFoundErr := k8sErrors.NewNotFound(schema.GroupResource{Group: "core", Resource: "namespace"}, "bar")
 
 	tests := []struct {
 		name    string
@@ -42,7 +43,51 @@ func TestHandleOutdatedPodInformer(t *testing.T) {
 			fetcher: func(run uint, nsName, podName string, newPod bool) (*slim_corev1.Pod, *endpoint.K8sMetadata, error) {
 				return nil, nil, notFoundErr
 			},
-			err: func(string) error { return notFoundErr },
+			err: func(uid string) error {
+				if uid == "" {
+					return notFoundErr
+				}
+				return endpointmetadata.ErrPodStoreOutdated
+			},
+			retries: 20,
+		},
+		{
+			name: "pod not found, then found",
+			fetcher: func(run uint, nsName, podName string, newPod bool) (*slim_corev1.Pod, *endpoint.K8sMetadata, error) {
+				if run < 5 {
+					return nil, nil, notFoundErr
+				}
+
+				return &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{
+					Name: podName, Namespace: nsName, UID: "uid",
+				}}, &endpoint.K8sMetadata{}, nil
+			},
+			err: func(uid string) error {
+				if uid == "" {
+					return notFoundErr
+				}
+				return nil
+			},
+			retries: 6,
+		},
+		{
+			name: "namespace not found, then found",
+			fetcher: func(run uint, nsName, podName string, newPod bool) (*slim_corev1.Pod, *endpoint.K8sMetadata, error) {
+				if run < 5 {
+					return nil, nil, nsNotFoundErr
+				}
+
+				return &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{
+					Name: podName, Namespace: nsName, UID: "uid",
+				}}, &endpoint.K8sMetadata{}, nil
+			},
+			err: func(uid string) error {
+				if uid == "" {
+					return nsNotFoundErr
+				}
+				return nil
+			},
+			retries: 6,
 		},
 		{
 			name: "uid mismatch",

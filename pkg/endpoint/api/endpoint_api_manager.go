@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"sync"
 
+	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 
@@ -213,9 +214,10 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 
 			// Fetch the latest instance of the pod because
 			// fetchK8sMetadataForEndpoint() returned a stale pod from the
-			// store. If there's a mismatch in UIDs, this is an indication of a
-			// StatefulSet workload that was restarted on the local node and we
-			// must handle it as a special case. See GH-30409.
+			// store, or did not find the pod in the store at all. If there's a
+			// mismatch in UIDs, this is an indication of a StatefulSet workload
+			// that was restarted on the local node and we must handle it as a
+			// special case. See GH-30409.
 			if newPod, err2 := m.clientset.Slim().CoreV1().Pods(ep.K8sNamespace).Get(
 				ctx, ep.K8sPodName, metav1.GetOptions{},
 			); err2 != nil {
@@ -372,8 +374,16 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 var handleOutdatedPodInformerRetryPeriod = 100 * time.Millisecond
 
 // handleOutdatedPodInformer is only used when creating new Endpoints, never for restored endpoints!
+//
+// It waits for the local Pod store to catch up with the Pod the CNI plugin is
+// creating the Endpoint for. The store is considered outdated, and the lookup
+// is retried, when it holds an older Pod with the same name (UID mismatch) or
+// when it does not hold the Pod (or its Namespace) yet. The latter happens when
+// the CNI ADD request reaches the agent before the Pod watcher has delivered
+// the Pod, and would otherwise leave the new Endpoint with the 'init' identity
+// until the metadata resolver controller retries.
 func (m *endpointAPIManager) handleOutdatedPodInformer(ctx context.Context, ep *endpoint.Endpoint) (pod *slim_corev1.Pod, k8sMetadata *endpoint.K8sMetadata, err error) {
-	var once sync.Once
+	var onceOutdated, onceNotFound sync.Once
 
 	// Average attempt is every 100ms.
 	err = resiliency.Retry(ctx, handleOutdatedPodInformerRetryPeriod, 20, func(_ context.Context, _ int) (bool, error) {
@@ -386,10 +396,25 @@ func (m *endpointAPIManager) handleOutdatedPodInformer(ctx context.Context, ep *
 		}
 
 		if errors.Is(err2, endpointmetadata.ErrPodStoreOutdated) {
-			once.Do(func() {
+			onceOutdated.Do(func() {
 				m.logger.Warn("Detected outdated Pod UID during Endpoint creation. Endpoint creation cannot proceed with an outdated Pod store. Attempting to fetch latest Pod.",
 					logfields.K8sPodName, ep.K8sNamespace+"/"+ep.K8sPodName,
 					logfields.K8sUID, ep.K8sUID,
+				)
+			})
+
+			return false, nil
+		}
+
+		if k8sErrors.IsNotFound(err2) {
+			// The CNI plugin only creates Endpoints for Pods that exist, so
+			// the Pod store has not received this Pod yet. Wait for it rather
+			// than creating the Endpoint with the 'init' identity.
+			onceNotFound.Do(func() {
+				m.logger.Debug("Pod not yet present in the Pod store during Endpoint creation. Waiting for the Pod store to catch up.",
+					logfields.K8sPodName, ep.K8sNamespace+"/"+ep.K8sPodName,
+					logfields.K8sUID, ep.K8sUID,
+					logfields.Error, err2,
 				)
 			})
 
